@@ -304,28 +304,29 @@ func New(
 	}
 
 	c := &Manager{
-		q:                    q,
-		wsHub:                wsHub,
-		i18n:                 i18n,
-		dispatcher:           dispatcher,
-		inboxStore:           inboxStore,
-		userStore:            userStore,
-		teamStore:            teamStore,
-		mediaStore:           mediaStore,
-		settingsStore:        settingsStore,
-		csatStore:            csatStore,
-		webhookStore:         webhook,
-		slaStore:             slaStore,
-		statusStore:          statusStore,
-		priorityStore:        priorityStore,
-		automation:           automation,
-		template:             template,
-		db:                   opts.DB,
-		lo:                   opts.Lo,
-		incomingMessageQueue: make(chan models.IncomingMessage, opts.IncomingMessageQueueSize),
-		outgoingMessageQueue: make(chan models.Message, opts.OutgoingMessageQueueSize),
-		continuityConfig:     continuityConfig,
-		subjectRefFormat:     subjectRefFormat,
+		q:                          q,
+		wsHub:                      wsHub,
+		i18n:                       i18n,
+		dispatcher:                 dispatcher,
+		inboxStore:                 inboxStore,
+		userStore:                  userStore,
+		teamStore:                  teamStore,
+		mediaStore:                 mediaStore,
+		settingsStore:              settingsStore,
+		csatStore:                  csatStore,
+		webhookStore:               webhook,
+		slaStore:                   slaStore,
+		statusStore:                statusStore,
+		priorityStore:              priorityStore,
+		automation:                 automation,
+		template:                   template,
+		db:                         opts.DB,
+		lo:                         opts.Lo,
+		incomingMessageQueue:       make(chan models.IncomingMessage, opts.IncomingMessageQueueSize),
+		outgoingMessageQueue:       make(chan models.Message, opts.OutgoingMessageQueueSize),
+		outgoingProcessingMessages: sync.Map{},
+		continuityConfig:           continuityConfig,
+		subjectRefFormat:           subjectRefFormat,
 	}
 
 	return c, nil
@@ -392,8 +393,8 @@ type queries struct {
 	GetMessage                         *sqlx.Stmt `query:"get-message"`
 	GetCSATMessages                    *sqlx.Stmt `query:"get-csat-messages"`
 	GetMessages                        string     `query:"get-messages"`
-	ClaimOutgoingPendingMessages       *sqlx.Stmt `query:"claim-outgoing-pending-messages"`
 	GetContactUnreadPreviewMessages    *sqlx.Stmt `query:"get-contact-unread-preview-messages"`
+	GetOutgoingPendingMessages         *sqlx.Stmt `query:"get-outgoing-pending-messages"`
 	GetMessageSourceIDs                *sqlx.Stmt `query:"get-message-source-ids"`
 	GetPreviousMessages                *sqlx.Stmt `query:"get-previous-messages"`
 	GetEmailSenderMessage              *sqlx.Stmt `query:"get-email-sender-message"`
