@@ -355,7 +355,7 @@ type Message struct {
 	SenderType        string                 `db:"sender_type" json:"sender_type"`
 	InboxID           int                    `db:"inbox_id" json:"-"`
 	Meta              json.RawMessage        `db:"meta" json:"meta"`
-	ProcessingAt      null.Time              `db:"processing_at" json:"-"`
+	ProcessingAt      null.Time              `db:"processing_at" json:"-"` // Unused; kept so RETURNING * scans while the column exists.
 	Attachments       attachment.Attachments `db:"attachments" json:"attachments"`
 	From              string                 `db:"from"  json:"-"`
 	Subject           string                 `db:"subject" json:"-"`

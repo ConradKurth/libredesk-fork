@@ -7,9 +7,10 @@ import (
 	"github.com/abhinavxd/libredesk/internal/dbutil"
 	"github.com/abhinavxd/libredesk/internal/testutil"
 	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 )
 
-func TestClaimOutgoingPendingMessagesSerializesConversations(t *testing.T) {
+func TestGetOutgoingPendingMessagesSerializesConversations(t *testing.T) {
 	db := testutil.NewDB(t, "conversation")
 	var q queries
 	if err := dbutil.ScanSQLFile("queries.sql", &q, db, efs); err != nil {
@@ -22,21 +23,13 @@ func TestClaimOutgoingPendingMessagesSerializesConversations(t *testing.T) {
 	firstB := insertPendingMessage(t, db, conversationB, senderID, "b1")
 	insertPendingMessage(t, db, conversationB, senderID, "b2")
 
-	// Only the oldest pending message of each conversation is claimable.
-	assertClaimedMessageIDs(t, q.ClaimOutgoingPendingMessages, []int{firstA, firstB})
-	// Claimed messages are leased, and later ones wait behind them, so another replica claims nothing.
-	assertClaimedMessageIDs(t, q.ClaimOutgoingPendingMessages, []int{})
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, []int{firstA, firstB})
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, []int{conversationA}, []int{firstB})
 
 	if _, err := db.Exec(`UPDATE conversation_messages SET status = 'sent' WHERE id = $1`, firstA); err != nil {
 		t.Fatalf("marking first message sent: %v", err)
 	}
-	assertClaimedMessageIDs(t, q.ClaimOutgoingPendingMessages, []int{secondA})
-
-	// An expired lease (crashed replica) makes the message claimable again.
-	if _, err := db.Exec(`UPDATE conversation_messages SET processing_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, firstB); err != nil {
-		t.Fatalf("expiring lease: %v", err)
-	}
-	assertClaimedMessageIDs(t, q.ClaimOutgoingPendingMessages, []int{firstB})
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, []int{secondA, firstB})
 }
 
 func seedOutgoingOrderTest(t *testing.T, db *sqlx.DB) (int, int, int) {
@@ -78,11 +71,14 @@ func insertPendingMessage(t *testing.T, db *sqlx.DB, conversationID, senderID in
 	return id
 }
 
-func assertClaimedMessageIDs(t *testing.T, stmt *sqlx.Stmt, want []int) {
+func assertPendingMessageIDs(t *testing.T, stmt *sqlx.Stmt, processing, want []int) {
 	t.Helper()
+	if processing == nil {
+		processing = []int{}
+	}
 	var messages []models.Message
-	if err := stmt.Select(&messages, outgoingMessageLeaseSecs); err != nil {
-		t.Fatalf("claiming pending messages: %v", err)
+	if err := stmt.Select(&messages, pq.Array(processing)); err != nil {
+		t.Fatalf("selecting pending messages: %v", err)
 	}
 	if len(messages) != len(want) {
 		t.Fatalf("got %d messages, want %d", len(messages), len(want))

@@ -915,37 +915,7 @@ WHERE c.uuid = $1 AND m.private = false AND m.type IN ('incoming', 'outgoing')
 ORDER BY (m.type = 'outgoing') DESC, m.id DESC
 LIMIT 1;
 
--- name: claim-outgoing-pending-messages
--- Atomically claims pending outgoing messages for this process by stamping
--- processing_at, so that with multiple app replicas each message is sent exactly
--- once. FOR UPDATE SKIP LOCKED stops two replicas grabbing the same row; the
--- processing_at lease ($1 seconds) lets a message claimed by a crashed replica
--- be reclaimed after it expires. Only the oldest pending message of each
--- conversation is claimable, so replies go out in order: a later message waits
--- until the earlier one (in flight on any replica) is no longer pending.
-WITH candidate AS (
-    SELECT m.id
-    FROM conversation_messages m
-    WHERE m.status = 'pending' AND m.type = 'outgoing' AND m.private = false
-      AND (m.processing_at IS NULL OR m.processing_at < NOW() - make_interval(secs => $1::int))
-      AND NOT EXISTS (
-          SELECT 1
-          FROM conversation_messages earlier
-          WHERE earlier.conversation_id = m.conversation_id
-            AND earlier.status = 'pending'
-            AND earlier.type = 'outgoing'
-            AND earlier.private = false
-            AND earlier.id < m.id
-      )
-    ORDER BY m.id
-    FOR UPDATE SKIP LOCKED
-),
-claimed AS (
-    UPDATE conversation_messages
-    SET processing_at = NOW()
-    WHERE id IN (SELECT id FROM candidate)
-    RETURNING id
-)
+-- name: get-outgoing-pending-messages
 SELECT
     m.id,
     m.created_at,
@@ -959,9 +929,13 @@ SELECT
     m.conversation_id,
     m.uuid,
     m.private,
+    m.sender_type,
     m.sender_id,
     m.meta,
+    c.uuid as conversation_uuid,
+    m.content_type,
     m.source_id,
+    m.meta,
     ARRAY(SELECT jsonb_array_elements_text(m.meta->'cc')) AS cc,
     ARRAY(SELECT jsonb_array_elements_text(m.meta->'bcc')) AS bcc,
     ARRAY(SELECT jsonb_array_elements_text(m.meta->'to')) AS to,
@@ -969,10 +943,21 @@ SELECT
     c.uuid as conversation_uuid,
     c.subject,
     c.contact_id as message_receiver_id,
+    c.subject,
     c.reference_number
 FROM conversation_messages m
 INNER JOIN conversations c ON c.id = m.conversation_id
-WHERE m.id IN (SELECT id FROM claimed)
+WHERE m.status = 'pending' AND m.type = 'outgoing' AND m.private = false
+AND NOT (m.conversation_id = ANY($1::INT[]))
+AND NOT EXISTS (
+    SELECT 1
+    FROM conversation_messages earlier
+    WHERE earlier.conversation_id = m.conversation_id
+      AND earlier.status = 'pending'
+      AND earlier.type = 'outgoing'
+      AND earlier.private = false
+      AND earlier.id < m.id
+)
 ORDER BY m.id
 
 -- name: get-csat-messages
@@ -1098,16 +1083,9 @@ inserted_msg AS (
        $1, $2, (SELECT id FROM conversation_id),
        $5, $6, $7, $8, $9, $10, $11, $12
    )
-   -- Explicit column list (not RETURNING *) so adding a column to
-   -- conversation_messages can never break the scan into models.Message.
-   RETURNING id, created_at, updated_at, "uuid", "type", status, private,
-       conversation_id, content_type, "content", text_content, source_id,
-       sender_id, sender_type, meta, processing_at
+   RETURNING *
 )
-SELECT id, created_at, updated_at, "uuid", "type", status, private,
-    conversation_id, content_type, "content", text_content, source_id,
-    sender_id, sender_type, meta, processing_at
-FROM inserted_msg;
+SELECT * FROM inserted_msg;
 
 -- name: message-exists-by-source-id
 SELECT conversation_id

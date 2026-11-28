@@ -54,12 +54,6 @@ type fromNameVars struct {
 
 type fromNameAgent struct{ FirstName, LastName, FullName string }
 
-// outgoingMessageLeaseSecs is how long a claimed pending outgoing message stays
-// reserved (processing_at) before another replica may reclaim it. It must exceed
-// the worst-case send time so an in-flight send is never duplicated, while still
-// allowing recovery of messages claimed by a replica that crashed mid-send.
-const outgoingMessageLeaseSecs = 300
-
 type fromNameInbox struct{ Name string }
 
 // previousMessage is one earlier message exposed to the outgoing email template. String fields are HTML-escaped.
@@ -109,19 +103,16 @@ func (m *Manager) Run(ctx context.Context, incomingQWorkers, outgoingQWorkers, s
 		case <-ctx.Done():
 			return
 		case <-dbScanner.C:
-			var pendingMessages = []models.Message{}
+			pendingMessages := []models.Message{}
+			processingConversationIDs := m.getOutgoingProcessingConversationIDs()
 
-			// Atomically claim pending outgoing messages (stamps processing_at with
-			// FOR UPDATE SKIP LOCKED) so that across multiple app replicas each
-			// message is dispatched exactly once. The lease lets a message claimed
-			// by a crashed replica be reclaimed after it expires.
-			if err := m.q.ClaimOutgoingPendingMessages.Select(&pendingMessages, outgoingMessageLeaseSecs); err != nil {
-				m.lo.Error("error claiming pending messages from db", "error", err)
+			if err := m.q.GetOutgoingPendingMessages.Select(&pendingMessages, pq.Array(processingConversationIDs)); err != nil {
+				m.lo.Error("error fetching pending messages from db", "error", err)
 				continue
 			}
 
-			// Push each claimed message to the outgoing queue.
 			for _, message := range pendingMessages {
+				m.outgoingProcessingMessages.Store(message.ID, message.ConversationID)
 				m.outgoingMessageQueue <- message
 			}
 		}
@@ -173,6 +164,8 @@ func (m *Manager) MessageSenderWorker(ctx context.Context) {
 
 // sendOutgoingMessage sends an outgoing message.
 func (m *Manager) sendOutgoingMessage(message models.Message) {
+	defer m.outgoingProcessingMessages.Delete(message.ID)
+
 	// Helper function to handle errors
 	handleError := func(err error, errorMsg string) bool {
 		if err != nil {
@@ -1635,6 +1628,17 @@ func (m *Manager) attachAttachmentsToMessage(message *models.Message) error {
 	message.Attachments = attachments
 
 	return nil
+}
+
+func (m *Manager) getOutgoingProcessingConversationIDs() []int {
+	out := make([]int, 0)
+	m.outgoingProcessingMessages.Range(func(_, value any) bool {
+		if conversationID, ok := value.(int); ok {
+			out = append(out, conversationID)
+		}
+		return true
+	})
+	return out
 }
 
 // deleteUploadedMedia removes attachment files and their thumbnails uploaded for a message that was not saved.

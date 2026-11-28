@@ -26,7 +26,6 @@ import (
 	"github.com/abhinavxd/libredesk/internal/colorlog"
 	"github.com/abhinavxd/libredesk/internal/csat"
 	customAttribute "github.com/abhinavxd/libredesk/internal/custom_attribute"
-	"github.com/abhinavxd/libredesk/internal/inbox/channel/livechat"
 	"github.com/abhinavxd/libredesk/internal/inbox/channel/livechat/proactive"
 	"github.com/abhinavxd/libredesk/internal/macro"
 	notifier "github.com/abhinavxd/libredesk/internal/notification"
@@ -35,11 +34,9 @@ import (
 	"github.com/abhinavxd/libredesk/internal/sla"
 	umodels "github.com/abhinavxd/libredesk/internal/user/models"
 	"github.com/abhinavxd/libredesk/internal/view"
-	"github.com/abhinavxd/libredesk/internal/ws/redisbackplane"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/abhinavxd/libredesk/internal/automation"
-	"github.com/abhinavxd/libredesk/internal/cluster"
 	contextlink "github.com/abhinavxd/libredesk/internal/context_link"
 	"github.com/abhinavxd/libredesk/internal/conversation"
 	"github.com/abhinavxd/libredesk/internal/conversation/priority"
@@ -97,23 +94,6 @@ const (
 	sampleEncKey = "your-32-char-random-string-here!"
 
 	serverShutdownTimeout = 8 * time.Second
-
-	// wsBackplaneChannel is the Redis pub/sub channel over which WebSocket
-	// broadcasts are relayed between instances for multi-instance deployments.
-	wsBackplaneChannel = "libredesk:ws:broadcast"
-
-	// widgetRelayChannel relays live chat widget payloads (replies, typing,
-	// conversation updates) to the instance holding the contact's websocket.
-	widgetRelayChannel = "libredesk:ws:widget"
-
-	// inboxReloadChannel tells every instance to reload an inbox after it changes.
-	inboxReloadChannel = "libredesk:inbox:reload"
-
-	// clusterLeaderKey is the Redis key holding the current leader's lease when
-	// cluster.enabled is set. Only the lease holder runs the singleton background
-	// jobs (see startLeaderJobs in Main), so a multi-instance deployment does not
-	// duplicate their side-effects.
-	clusterLeaderKey = "libredesk:cluster:leader"
 )
 
 // App is the global app context which is passed and injected in the http handlers.
@@ -170,8 +150,6 @@ type App struct {
 	// Inbox IDs whose provider credentials were recently rejected, keyed to the last error time.
 	inboxAuthErrors sync.Map
 	wsHub           *ws.Hub
-	widgetRelay     *livechat.Relay
-	inboxReloads    *inboxReloadRelay
 
 	// Global state that stores data on an available app update.
 	update *AppUpdate
@@ -302,10 +280,6 @@ func main() {
 	)
 
 	wsHub.SetConversationStore(conversation)
-	// Relay WebSocket broadcasts across instances over Redis so real-time updates
-	// work when running more than one replica. Redis is already a hard dependency.
-	wsHub.SetBackplane(redisbackplane.New(rdb, wsBackplaneChannel, initLogger("ws-backplane")))
-	go wsHub.ConsumeBackplane(ctx)
 	automation.SetConversationStore(conversation)
 	systemUser, err := user.GetSystemUser()
 	if err != nil {
@@ -319,15 +293,25 @@ func main() {
 	conversation.SetWhatsAppTemplateStore(waTemplates)
 	conversation.SetArticleReferenceStore(helpCenter)
 
-	// Worker pools that process work produced on this instance. They run on
-	// every replica: each task is enqueued and consumed within the same process,
-	// so nothing is duplicated across a multi-instance deployment. The singleton
-	// background jobs that must run on exactly one instance are started under
-	// leadership further below (see startLeaderJobs).
-	automation.Run(ctx, automationWorkers)
+	go automation.Run(ctx, automationWorkers)
+	go autoassigner.Run(ctx, autoAssignInterval)
+	go conversation.RunUnsnoozer(ctx, unsnoozeInterval)
+	go conversation.RunContinuity(ctx)
 	go webhook.Run(ctx)
 	go notifier.Run(ctx)
+	go sla.Run(ctx, slaEvaluationInterval)
+	go sla.SendNotifications(ctx)
+	go media.DeleteUnlinkedMedia(ctx)
+	go user.MonitorUserAvailability(ctx, onUsersOffline(conversation))
+	go conversation.RunDraftCleaner(ctx, draftRetentionDuration)
+	go userNotification.RunNotificationCleaner(ctx)
+	go helpCenter.RunSearchLogCleaner(ctx)
+	if ko.Bool("notification.email.enabled") {
+		go notificationEmailQueue.Run(ctx)
+	}
+	go pushNotification.Run(ctx)
 	go aiAgent.Run(ctx, cmp.Or(ko.Int("ai_agent.worker_count"), 10))
+	go ai.Run(ctx)
 
 	var app = &App{
 		ctx:              ctx,
@@ -374,8 +358,6 @@ func main() {
 		userNotification: userNotification,
 		whatsappClient:   waClient,
 		whatsappTemplate: waTemplates,
-		widgetRelay:      initWidgetRelay(rdb, inbox),
-		inboxReloads:     initInboxReloadRelay(rdb),
 		notificationPref: notificationPreference,
 		pushNotification: pushNotification,
 		wsHub:            wsHub,
@@ -383,16 +365,17 @@ func main() {
 	app.consts.Store(constants)
 	helpCenterCacheOpts.Logger = log.New(helpCenterCacheLogWriter{lo: app.lo}, "", 0)
 
-	// Every instance registers the inboxes, so any replica can send through them and serve
-	// widget connections; only the leader starts their receivers (see startLeaderJobs).
-	initInboxes(app)
-	go app.widgetRelay.Consume(ctx)
-	go app.inboxReloads.consume(ctx, app)
-
 	waClient.SetAuthErrorHook(makeWhatsAppAuthErrorHook(app))
 	if err := ensureWhatsAppIngester(app); err != nil {
 		app.lo.Error("error starting whatsapp ingester, inbound whatsapp messages will not be processed", "error", err)
 	}
+
+	startInboxes(ctx, inbox, conversation, user, conversation.SignAvatarURL, waClient, conversation, makeInboxAuthStatusHook(app))
+
+	// The outgoing scanner needs the inboxes registered, else queued messages fail with "inbox not found".
+	go conversation.Run(ctx, messageIncomingQWorkers, messageOutgoingQWorkers, messageOutgoingScanInterval)
+
+	go whatsappTemplateSyncWorker(ctx, app)
 
 	g := fastglue.NewGlue()
 	g.SetContext(app)
@@ -421,53 +404,9 @@ func main() {
 		}
 	}()
 
-	// Singleton background jobs: periodic scanners, external pollers (IMAP
-	// receivers), time-triggers and cleaners. Each must run on exactly one
-	// instance — running them on every replica would duplicate their external
-	// side-effects (double email sends, duplicate ticket ingestion, doubled
-	// notifications). They are started under leadership so they run once
-	// cluster-wide; when leadership is lost, leaderCtx is cancelled and every job
-	// stops. Handler-fed worker pools (started above) keep running on all replicas.
-	startLeaderJobs := func(leaderCtx context.Context) {
-		// Receivers (IMAP polling) run on the leader only; the inboxes are already registered everywhere.
-		if err := inbox.Start(leaderCtx); err != nil {
-			log.Fatalf("error starting inboxes: %v", err)
-		}
-		go automation.RunTimeTriggers(leaderCtx)
-		go autoassigner.Run(leaderCtx, autoAssignInterval)
-		// The outgoing scanner needs the inboxes registered, else queued messages fail with "inbox not found".
-		go conversation.Run(leaderCtx, messageIncomingQWorkers, messageOutgoingQWorkers, messageOutgoingScanInterval)
-		go whatsappTemplateSyncWorker(leaderCtx, app)
-		go conversation.RunUnsnoozer(leaderCtx, unsnoozeInterval)
-		go conversation.RunContinuity(leaderCtx)
-		go sla.Run(leaderCtx, slaEvaluationInterval)
-		go sla.SendNotifications(leaderCtx)
-		go media.DeleteUnlinkedMedia(leaderCtx)
-		go user.MonitorUserAvailability(leaderCtx, onUsersOffline(conversation))
-		go conversation.RunDraftCleaner(leaderCtx, draftRetentionDuration)
-		go userNotification.RunNotificationCleaner(leaderCtx)
-		go helpCenter.RunSearchLogCleaner(leaderCtx)
-		// Queue drainers: poll DB-backed queues and send. Singleton — must run
-		// under leadership, else every replica sends each queued notification.
-		if ko.Bool("notification.email.enabled") {
-			go notificationEmailQueue.Run(leaderCtx)
-		}
-		go pushNotification.Run(leaderCtx)
-		go ai.Run(leaderCtx)
-		if ko.Bool("app.check_updates") {
-			go checkUpdates(versionString, time.Hour*1, app)
-		}
-	}
-
-	if ko.Bool("cluster.enabled") {
-		// Multi-instance: contend for leadership. startLeaderJobs runs only while
-		// this instance holds the lease; all replicas keep serving HTTP/WS.
-		leaseTTL := cmp.Or(ko.Duration("cluster.lease_ttl"), cluster.DefaultLeaseTTL)
-		coordinator := cluster.New(rdb, clusterLeaderKey, leaseTTL, initLogger("cluster"))
-		go coordinator.Run(ctx, startLeaderJobs)
-	} else {
-		// Single-instance (default): run every background job directly.
-		startLeaderJobs(ctx)
+	// Start the app update checker.
+	if ko.Bool("app.check_updates") {
+		go checkUpdates(versionString, time.Hour*1, app)
 	}
 
 	// Wait for shutdown signal.
