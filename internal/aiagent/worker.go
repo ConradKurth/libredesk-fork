@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -226,8 +227,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		return
 	}
 
-	private := false
-	msgs, _, err := m.convo.GetConversationMessages(conv.UUID, 1, m.maxHistoryMessages, &private, []string{cmodels.MessageIncoming, cmodels.MessageOutgoing})
+	msgs, _, err := m.convo.GetAIConversationMessages(conv.UUID, 1 /** page **/, m.maxHistoryMessages)
 	if err != nil {
 		m.lo.Error("error fetching messages for ai agent", "conversation_uuid", conv.UUID, "error", err)
 		return
@@ -279,14 +279,18 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	}
 
 	contactLines := contactFieldLines(conv.Contact)
-	systemPrompt := buildSystemPrompt(assistant) + "\n\n" + currentTimeLine(m.localNow())
+	systemPrompt := buildSystemPrompt(assistant)
+	if msgs[0].Total > len(msgs) {
+		systemPrompt += "\n\nOnly the latest public messages are included. Earlier messages are omitted."
+	}
 	if len(contactLines) == 0 {
 		systemPrompt += "\n\n" + noContactIdentityNote
 	}
-	history := m.buildHistory(ctx, msgs, conv.ContactID)
+	loc := m.ai.WorkspaceLocation()
+	history := m.buildHistory(ctx, msgs, conv.ContactID, loc)
 	// Keep customer-controlled data (contact fields, subject, attributes) out of the system prompt; it
 	// stays in a user-role block so it ranks below the assistant's instructions, not beside them.
-	if block := customerContextBlock(conv, contactLines); block != "" {
+	if block := customerContextBlock(conv, contactLines, loc); block != "" {
 		history = append([]aimodels.ChatMessage{{Role: aimodels.RoleUser, Content: block}}, history...)
 	}
 	m.lo.Debug("ai agent running", "conversation_uuid", conv.UUID, "history_messages", len(history), "turns", turns)
@@ -348,6 +352,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 				outcome.handoffReason = reason
 			}
 		},
+		OnToolRequest: outcome.toolCalled,
 	}
 	timeout := emailRunTimeout
 	if conv.InboxChannel != channelEmail {
@@ -385,7 +390,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		if outcome.handedOff {
 			reason = outcome.handoffReason
 		}
-		m.handoff(conv, assistant, reason)
+		m.handoff(conv, assistant, m.failedRunReason(outcome, reason))
 		return
 	}
 	// The assistant escalated: post its answer (the knowledge-base part it could give), then hand off.
@@ -457,7 +462,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 			answerMeta["asks_confirmation"] = true
 		}
 		if err := m.postReply(conv, assistant, answer, answerMeta); err != nil {
-			m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+			m.handoff(conv, assistant, m.failedRunReason(outcome, m.i18n.T("ai.agent.handoffError")))
 			return
 		}
 	}
@@ -468,7 +473,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		meta := suggestedRepliesMeta(confirmSuggestions)
 		meta["is_confirmation"] = true
 		if err := m.postReply(conv, assistant, confirm, meta); err != nil {
-			m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+			m.handoff(conv, assistant, m.failedRunReason(outcome, m.i18n.T("ai.agent.handoffError")))
 			return
 		}
 	}
@@ -478,7 +483,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	}
 	if answer == "" {
 		m.lo.Debug("ai agent no answer, handing off", "conversation_uuid", conv.UUID)
-		m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffNoAnswer"))
+		m.handoff(conv, assistant, m.failedRunReason(outcome, m.i18n.T("ai.agent.handoffNoAnswer")))
 	}
 }
 
@@ -533,6 +538,18 @@ func cleanReply(s string) string {
 	s = typedToolName.ReplaceAllString(s, "")
 	s = urlLike.ReplaceAllStringFunc(s, urlDashes.Replace)
 	return trimBlank(s)
+}
+
+// failedRunReason appends the custom tools a run called, HTML-escaped for the note, to the handoff reason of a run whose full reply did not reach the customer.
+func (m *Manager) failedRunReason(outcome *runOutcome, reason string) string {
+	if len(outcome.calledTools) == 0 {
+		return reason
+	}
+	names := make([]string, len(outcome.calledTools))
+	for i, t := range outcome.calledTools {
+		names[i] = t.displayName
+	}
+	return strings.TrimSpace(reason + " " + m.i18n.Ts("ai.agent.handoffToolsCalled", "tools", html.EscapeString(strings.Join(names, ", "))))
 }
 
 // resolve runs after the reply is queued so the CSAT survey sent on resolve follows the answer.
@@ -714,18 +731,6 @@ func (m *Manager) actorUser(a models.Assistant) umodels.User {
 	return umodels.User{ID: a.UserID, FirstName: a.Name, Type: umodels.UserTypeAIAssistant}
 }
 
-// localNow returns the current time in the app timezone, falling back to fallbackTimezone.
-func (m *Manager) localNow() time.Time {
-	tz := m.setting.GetAppTimezone()
-	loc, err := time.LoadLocation(tz)
-	if tz == "" || err != nil {
-		if loc, err = time.LoadLocation(fallbackTimezone); err != nil {
-			return time.Now()
-		}
-	}
-	return time.Now().In(loc)
-}
-
 // PreviewReply runs the assistant against a test message with no side effects and returns the reply and the knowledge base items it was grounded in.
 func (m *Manager) PreviewReply(ctx context.Context, assistantID int, message string) (string, []models.PreviewSource, error) {
 	a, err := m.GetAssistant(assistantID)
@@ -742,7 +747,7 @@ func (m *Manager) PreviewReply(ctx context.Context, assistantID int, message str
 	runCtx, cancel := context.WithTimeout(ctx, livechatRunTimeout)
 	defer cancel()
 	// Preview is search-only: no custom tools (empty allowed set), no built-in, no side effects.
-	answer, err := m.ai.RunAgentWithTools(runCtx, buildSystemPrompt(a)+"\n\n"+currentTimeLine(m.localNow()), history, m.maxSteps, ai.ToolContext{}, []int{}, false, false, tools)
+	answer, err := m.ai.RunAgentWithTools(runCtx, buildSystemPrompt(a), history, m.maxSteps, ai.ToolContext{}, []int{}, false, false, tools)
 	if err != nil {
 		return "", nil, err
 	}
@@ -831,7 +836,7 @@ func latestInboundContact(msgs []cmodels.Message) *cmodels.Message {
 	return nil
 }
 
-func (m *Manager) buildHistory(ctx context.Context, msgs []cmodels.Message, contactID int) []aimodels.ChatMessage {
+func (m *Manager) buildHistory(ctx context.Context, msgs []cmodels.Message, contactID int, loc *time.Location) []aimodels.ChatMessage {
 	// Tools act as the primary contact, so a CC'd participant's message must never enter the prompt
 	// as a trusted user turn - it could inject instructions that drive those tools under the
 	// contact's identity. Keep the contact's own messages and the agent's replies; drop other contacts.
@@ -927,6 +932,9 @@ func (m *Manager) buildHistory(ctx context.Context, msgs []cmodels.Message, cont
 				text += "\n"
 			}
 			text += strings.Join(markers, "\n")
+		}
+		if !msg.CreatedAt.IsZero() {
+			text = "[" + msg.CreatedAt.In(loc).Format(time.RFC3339) + "]\n" + text
 		}
 		history = append(history, aimodels.ChatMessage{Role: role, Content: text, Images: images})
 	}

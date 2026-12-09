@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/abhinavxd/libredesk/internal/ai/models"
 	"github.com/zerodha/logf"
@@ -27,7 +28,7 @@ func TestDescribeImageUsesVisionModel(t *testing.T) {
 	lo := logf.New(logf.Opts{})
 	// The completion model is text-only (Vision false); the image must still reach the vision model.
 	cfg := models.ProviderConfig{BaseURL: srv.URL, APIKey: "test", Model: "text-model", VisionModel: "vision-model", ReasoningEffort: "low"}
-	client := NewOpenAIClient(visionConfig(cfg), &lo, srv.Client())
+	client := NewOpenAIClient(visionConfig(cfg), &lo, srv.Client(), time.UTC)
 	img := models.ChatImage{MediaType: "image/jpeg", Data: "aGVsbG8="}
 
 	got, err := describeImage(context.Background(), client, img)

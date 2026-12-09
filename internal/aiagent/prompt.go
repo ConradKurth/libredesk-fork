@@ -48,16 +48,6 @@ const cannotAnswerNoHandoff = `If you cannot answer from the knowledge base, or 
 // noContactIdentityNote is a trusted, data-free system-prompt line for when nothing identifies the contact.
 const noContactIdentityNote = "You do not have any identifying details for this customer yet. If you need to identify them for a request, ask."
 
-// fallbackTimezone is used for the prompt's current-time line when app.timezone is unset or invalid.
-const fallbackTimezone = "America/Los_Angeles"
-
-// currentTimeLine is a trusted, data-free system-prompt line stating the local date and time, so the
-// model can reason about weekdays, weekends and delivery windows instead of guessing what day it is.
-func currentTimeLine(now time.Time) string {
-	return "Current date and time: " + now.Format("Monday, January 2, 2006, 3:04 PM MST") +
-		". Use this for anything about today, weekdays, business days, or delivery dates."
-}
-
 // verificationNote guides the OTP flow; the actual gate is enforced server-side, this only shapes UX.
 const verificationNote = `This customer is not verified yet. Some tools need a verified customer and will tell you so if you call them too early. To verify:
 - Only verify when a tool you need reports the customer is not verified. Questions you can answer without their account data never need verification.
@@ -122,8 +112,17 @@ func contactFieldLines(c cmodels.ConversationContact) []string {
 }
 
 // customerContextBlock assembles customer-provided data (contact fields, subject, conversation attributes) into one delimited block, or "" when nothing is known.
-func customerContextBlock(conv cmodels.Conversation, contactLines []string) string {
+func customerContextBlock(conv cmodels.Conversation, contactLines []string, loc *time.Location) string {
 	lines := contactLines
+	if conv.ReferenceNumber != "" {
+		lines = append(lines, "- Conversation reference: "+conv.ReferenceNumber)
+	}
+	if conv.InboxChannel != "" {
+		lines = append(lines, "- Channel: "+conv.InboxChannel)
+	}
+	if !conv.CreatedAt.IsZero() {
+		lines = append(lines, "- Conversation started: "+conv.CreatedAt.In(loc).Format(time.RFC3339))
+	}
 	if subject := strings.TrimSpace(conv.Subject.String); subject != "" {
 		lines = append(lines, "- Conversation subject: "+subject)
 	}
