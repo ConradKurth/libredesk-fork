@@ -56,7 +56,7 @@ func (m *Manager) DescribeImage(ctx context.Context, img models.ChatImage) (stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, describeImageTimeout)
 	defer cancel()
-	return describeImage(ctx, NewOpenAIClient(visionConfig(cfg), m.lo, m.providerHTTPClient), img)
+	return describeImage(ctx, NewOpenAIClient(visionConfig(cfg), m.lo, m.providerHTTPClient, m.WorkspaceLocation()), img)
 }
 
 // visionConfig derives the image reader's client config from the completion config: same endpoint

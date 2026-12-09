@@ -54,6 +54,11 @@ var migList = []migFunc{
 	{"v2.9.1", migrations.V2_9_1},
 	{"v2.9.2", migrations.V2_9_2},
 	{"v2.9.3", migrations.V2_9_3},
+	// Upstream v2.10.0 keys. Prod records fork key v2.9.3, and every v2.10.0-rc.x key
+	// sorts above it, so all three run on the first deploy of this merge.
+	{"v2.10.0-rc.1", migrations.V2_10_0_RC1},
+	{"v2.10.0-rc.2", migrations.V2_10_0_RC2},
+	{"v2.10.0-rc.3", migrations.V2_10_0_RC3},
 }
 
 // upgrade upgrades the database to the current version by running SQL migration files

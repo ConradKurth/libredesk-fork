@@ -33,6 +33,8 @@ const (
 	// the assistant replies; its value is the reason noted for the team. A response header, not the
 	// body, so nothing the model reads or writes can trigger it.
 	handoffHeader = "X-Libredesk-Handoff"
+	// maxToolDisplayNameLen must stay in sync with the ai_tools.display_name DB check constraint.
+	maxToolDisplayNameLen = 140
 )
 
 var (
@@ -144,6 +146,8 @@ type ToolContext struct {
 	// queued work for a human (a replacement to approve, a return label to buy), so the assistant
 	// should hand the conversation off once its reply is posted.
 	OnHandoff func(reason string)
+	// OnToolRequest receives a custom tool's name and display name just before its HTTP request is sent.
+	OnToolRequest func(name, displayName string)
 }
 
 func (c ToolContext) verified() bool { return c.Verified != nil && c.Verified() }
@@ -186,6 +190,8 @@ func (t *httpTool) Parameters() types.JSONText {
 }
 
 func (t *httpTool) approvalRequired() bool { return t.tool.RequiresAgentApproval }
+
+func (t *httpTool) displayName() string { return t.tool.DisplayName }
 
 func (t *httpTool) toolID() int { return t.tool.ID }
 
@@ -275,6 +281,9 @@ func (t *httpTool) Execute(ctx context.Context, args string) (string, error) {
 	}
 	if t.tctx.InboxID != 0 {
 		req.Header.Set("X-Libredesk-Inbox-Id", strconv.Itoa(t.tctx.InboxID))
+	}
+	if t.tctx.OnToolRequest != nil {
+		t.tctx.OnToolRequest(t.tool.Name, t.tool.DisplayName)
 	}
 	resp, err := t.client.Do(req)
 	if err != nil {
